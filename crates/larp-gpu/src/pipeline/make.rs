@@ -490,6 +490,11 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        && let Some(hp) = p.made.get()
+    {
+        return hp.as_ref();
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -777,6 +782,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
                 nth,
+                frame,
+                pso = %p.key(),
+                quad = p.base.is_some(),
+                base_pso = p.base.as_ref().map(|base| base.key()),
                 created_in_play = from_blob.n + compiled.n,
                 created_in_play_from_blob = from_blob.n,
                 from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
@@ -1796,16 +1805,45 @@ fn say_drained() {
 /// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
+/// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
+fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut hashes = Vec::new();
+    let mut invalid = Vec::new();
+    for raw in value.unwrap_or_default().split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hash = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token)
+            .to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        } else {
+            invalid.push(token.to_owned());
+        }
+    }
+    (hashes, invalid)
+}
+
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        std::env::var("LARP_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+        let value = std::env::var("LARP_LEAVE_OUT").ok();
+        let (hashes, invalid) = parse_leave_out(value.as_deref());
+        if !invalid.is_empty() {
+            tracing::warn!(
+                invalid = ?invalid,
+                valid = hashes.len(),
+                "LARP_LEAVE_OUT ignored invalid shader hash entries"
+            );
+        }
+        hashes
     })
 }
 
@@ -1959,6 +1997,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
@@ -2132,5 +2171,31 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+}
+
+#[cfg(test)]
+mod leave_out_tests {
+    use super::parse_leave_out;
+
+    #[test]
+    fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
+        let (hashes, invalid) = parse_leave_out(Some(
+            " 0xC10E7D95D8266D2A, 0X43FC2AF1F70920F1, c10e7d95d8266d2a, ",
+        ));
+        assert_eq!(hashes, [
+            "c10e7d95d8266d2a",
+            "43fc2af1f70920f1",
+        ]);
+        assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn reports_non_hash_tokens_and_ignores_empty_entries() {
+        let (hashes, invalid) = parse_leave_out(Some(" , all,not-a-hash,0x,1234, "));
+        assert!(hashes.is_empty());
+        assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
+        assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
     }
 }

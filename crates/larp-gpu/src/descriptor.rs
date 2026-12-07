@@ -325,6 +325,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
@@ -1234,6 +1240,15 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations in [`read_record`] before sleeping 1 ms.
+///
+/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
+/// on ordinary, unpreempted writes to other slots in the same stripe, producing
+/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
+/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
+/// still backing off to 1 ms when a writer is genuinely preempted.
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1244,7 +1259,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1495,6 +1510,35 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // bytes.)
     let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Decoded 32-byte slot record from pre-read `[u64; 4]` words, covering both
+/// staged records and inline constant buffer views without re-reading the slot.
+#[derive(Clone, Copy)]
+pub(crate) enum DecodedRecord {
+    Staged(Record),
+    Constant(u64, u32),
+}
+
+/// Decodes a valid view slot record from 4 pre-read `u64` words.
+pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        let payload = payload(i, generation);
+        let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+        let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+        return Some(DecodedRecord::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size));
+    }
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
+}
+
+/// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
+pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+    view_at(r.i, r.generation)
 }
 
 /// A description of `N` words, if the title passes one.
